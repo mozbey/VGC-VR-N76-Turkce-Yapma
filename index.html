@@ -406,6 +406,12 @@ footer .ic { color: var(--brand); }
       <span class="chip" id="chipFlash" hidden></span>
     </div>
     <div class="lock" id="lockFlash"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span></span></div>
+      <div class="row" style="margin:8px 0">
+        <span class="status" id="imgState" role="status">İmaj indiriliyor…</span>
+        <button class="btn" id="imgRetryBtn" type="button" hidden>Yeniden indir</button>
+        <label class="btn" for="imgFile">Dosyadan seç…</label><input type="file" id="imgFile" accept=".bin,application/octet-stream" hidden>
+      </div>
+      <p class="note" id="imgHelp" hidden>İndirme başarısızsa: internet bağlantınızı ve VPN/antivirüs/güvenlik duvarını kontrol edin, sayfayı yenileyin ya da <a href="https://github.com/mozbey/VGC-VR-N76-Turkce-Yapma/raw/main/data/vr_n76_tr_asama13.bin">imajı elle indirip</a> "Dosyadan seç…" ile verin (SHA-256 yine denetlenir). Sayfa <code>file://</code> ile açıldıysa indirme çalışmaz; adresi tarayıcıdan (https://mozbey.github.io/VGC-VR-N76-Turkce-Yapma/) açın.</p>
     <div id="flashBody">
       <dl class="kv">
         <dt>İmaj</dt><dd id="imgTitle">-</dd>
@@ -473,8 +479,10 @@ const N = window.N76BT, O = window.N76OTA;
 const IMG_ID = 'asama13', IMG = O.IMAGES[IMG_ID];
 let radio = null, sim = null, simOta = null, serialLink = null, lastGoodPort = null, probeState = null, coord = null;
 let lastTarget = null, activeKind = null;
-let busy = false, flashing = false, backupSaved = false, foreign = false;
+let busy = false, flashing = false, backupSaved = false, foreign = false, reconnecting = false, pinging = null;
 let devInfo = null, didOrig = null, msgOrig = null, before = null, ctl = null, imageBytes = null, wake = null;
+let imgLoading = null, imgErr = '', otaReuse = true, kaTimer = null, kaFails = 0;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function log(s) { $('log').textContent += new Date().toLocaleTimeString('tr-TR') + '  ' + s + '\n'; $('log').scrollTop = $('log').scrollHeight; }
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -502,6 +510,7 @@ function lockReason() {
   if (!devInfo || !didOrig) return 'Önce telsizden okuyun (adım 2).';
   const why = eligibility();
   if (why) return 'Bu telsize yüklenemez: ' + why;
+  if (!imageBytes) return imgErr ? 'İmaj indirilemedi (adım 4\'teki hataya bakın).' : 'İmaj indiriliyor ve doğrulanıyor…';
   if (!backupSaved) return 'Önce yedek dosyasını indirin (adım 3).';
   return '';
 }
@@ -514,7 +523,7 @@ function refresh() {
   $('fullBtn').disabled = !on || busy;
   document.querySelectorAll('input[name=mode]').forEach(r => r.disabled = on || busy || (r.value === 'serial' && !hasSerial));
   $('chipSim').hidden = !(on && sim) && !(flashing && activeKind === 'sim');
-  setChip($('chipConn'), flashing ? 'Güncelleniyor' : on ? (probeState === 'noreply' ? 'Yanıt yok' : 'Bağlı') : 'Bağlı değil', flashing ? 'busy' : on ? (probeState === 'noreply' ? 'warn' : 'ok') : '');
+  setChip($('chipConn'), flashing ? 'Güncelleniyor' : reconnecting ? 'Yeniden bağlanıyor…' : on ? (probeState === 'noreply' ? 'Yanıt yok' : 'Bağlı') : 'Bağlı değil', (flashing || reconnecting) ? 'busy' : on ? (probeState === 'noreply' ? 'warn' : 'ok') : '');
   $('autoBtn').hidden = $('allPortsBtn').hidden = !(hasSerial && mode() === 'serial');
   $('autoBtn').disabled = $('allPortsBtn').disabled = on || busy;
   if (coord) coord.setConnected((on || flashing) && activeKind !== 'sim');
@@ -615,6 +624,7 @@ async function probeNow(myRadio) {
 
 /** opts: { pick: son çalışan portu atlayıp seçiciyi aç, all: süzgeçsiz tüm portlar }. reuse: son hedefi yeniden aç. */
 async function connect(reuse, opts) {
+  if (busy || reconnecting) return;             // devam eden bağlanma/yeniden bağlanma varken ikinci açma çağrısı yapılmaz
   opts = opts || {};
   const kind = reuse ? reuse.kind : mode();
   activeKind = kind;
@@ -640,10 +650,12 @@ async function connect(reuse, opts) {
       log('Port açılıyor (' + N.describePort(p).text + '; en çok ' + Math.round(openMs / 1000) + ' sn beklenir)…');
       let link = null;
       const myRadio = new N.Radio({ write: u8 => link.write(u8) }, 8000);
-      link = await N.openSerialLink(p, { timeoutMs: openMs, onTick: tick, onData: u8 => myRadio.feed(u8) });
+      link = await openLinkRetry(p, u8 => myRadio.feed(u8), openMs, tick, usedLast ? OPEN_DELAYS.slice(0, 3) : OPEN_DELAYS,
+        (i, n, s) => setStatus($('status'), 'Bluetooth bağlantısı kurulamadı, ' + Math.round(s / 1000) + ' sn sonra yeniden denenecek (' + i + '/' + n + ')…', 'busy'));
       adoptSerial(link, myRadio, p);
       log('Port açık.');
       await probeNow(myRadio);
+      if (radio === myRadio && probeState === 'ok') startKeepAlive();
     }
   } catch (e) {
     const info = N.explainPortError(e, phase);
@@ -675,6 +687,7 @@ async function autoFind() {
       adoptSerial(res.link, res.radio, res.port);
       probeState = 'ok'; lastGoodPort = res.port; devInfo = res.info; showInfo();
       setStatus($('status'), okText(res.info), 'ok'); log('Otomatik bul: ' + okText(res.info));
+      startKeepAlive();
     } else {
       const info = N.explainAutoFind(res.tried);
       setStatus($('status'), 'Telsiz yanıt vermiyor ⚠', 'warn'); log('Otomatik bul: ' + info.detail);
@@ -703,11 +716,93 @@ async function refreshConnection() {
 }
 
 async function lost(why) {
-  if (!radio || flashing) return;
-  busy = true; refresh(); log(why);
-  await teardown();
-  busy = false; setStatus($('status'), 'Bağlantı koptu', 'bad');
-  showConnHelp(N.explainPortError(Object.assign(new Error(why), { name: 'ConnectionLost' }), 'open'));
+  if (!radio || flashing || reconnecting) return;
+  if (sim || !lastTarget || lastTarget.kind !== 'serial') {
+    busy = true; refresh(); log(why);
+    await teardown();
+    busy = false; setStatus($('status'), 'Bağlantı koptu', 'bad');
+    showConnHelp(N.explainPortError(Object.assign(new Error(why), { name: 'ConnectionLost' }), 'open'));
+    refresh();
+    return;
+  }
+  await autoReconnect(why);
+}
+
+/* ---- bağlantıyı ayakta tutma ve otomatik yeniden bağlanma ---- */
+/** Bluetooth COM portunu açar. Windows, kapanan/kopan bir bağlantıyı hemen bırakmadığı için açma çoğu kez ilk denemede
+ *  "Failed to open serial port" (NetworkError) ile hemen düşer, birkaç sn sonra açılır: bu hatalarda bekleyip yeniden dener. */
+const OPEN_DELAYS = [1500, 3000, 5000, 8000, 10000, 10000, 15000];
+const RECONNECT_DELAYS = [3000, 5000, 8000, 10000, 10000, 15000, 15000, 15000];
+async function openLinkRetry(port, onData, openMs, tick, delays, note) {
+  delays = delays || OPEN_DELAYS;
+  for (let i = 0; ; i++) {
+    try { return await N.openSerialLink(port, { timeoutMs: openMs, onTick: tick, onData }); }
+    catch (e) {
+      const m = String(e && e.message || e);
+      if (!(e && (e.name === 'NetworkError' || e.name === 'InvalidStateError')) || i >= delays.length) throw e;
+      if (/already open/i.test(m)) { try { await port.close(); } catch (_) {} }
+      log('Bağlantı kurulamadı (' + (i + 1) + '/' + (delays.length + 1) + '): ' + m + ' — ' + Math.round(delays[i] / 1000) + ' sn sonra yeniden denenecek.');
+      if (note) note(i + 1, delays.length + 1, delays[i]);
+      await sleep(delays[i]);
+    }
+  }
+}
+
+/** Telsiz boştayken 7 sn'de bir salt okunur GET_DEV_INFO gönderir: bağlantıyı canlı tutar, sessiz kopmayı fark eder. */
+function startKeepAlive() { stopKeepAlive(); kaFails = 0; kaTimer = setInterval(keepAlive, 7000); }
+function stopKeepAlive() { if (kaTimer) { clearInterval(kaTimer); kaTimer = null; } }
+async function keepAlive() {
+  const r = radio;
+  if (!r || sim || busy || flashing || reconnecting || pinging || r.pending) return;
+  pinging = (async () => {
+    try { await r.getDevInfo(); kaFails = 0; }
+    catch (e) {
+      if (radio !== r || busy || flashing || reconnecting) return;
+      if (++kaFails >= 2) { kaFails = 0; lost('Telsiz yanıt vermiyor (iki sorgu cevapsız kaldı): Bluetooth bağlantısı kopmuş.'); }
+      else log('Canlı tutma sorgusu cevapsız kaldı (' + kaFails + '/2).');
+    }
+  })();
+  try { await pinging; } finally { pinging = null; }
+}
+async function waitPing() { if (pinging) { try { await pinging; } catch (_) {} } }
+
+/** Bağlantı koptu: aynı porta kendiliğinden yeniden bağlanır. Aynı telsizse okunan bilgi ve yedek durumu korunur. */
+async function autoReconnect(why) {
+  if (reconnecting || flashing || !lastTarget || lastTarget.kind !== 'serial') return;
+  reconnecting = true; busy = true; stopKeepAlive();
+  const port = lastTarget.port;
+  log(why); log('Otomatik yeniden bağlanılıyor…');
+  radio = null; probeState = null; await closeLinks();
+  hideConnHelp(); refresh(); setStatus($('status'), 'Bağlantı koptu, otomatik yeniden bağlanılıyor…', 'busy');
+  let ok = false, sameRadio = true, why2 = '';
+  try {
+    await sleep(3000);                          // Windows'un eski Bluetooth bağlantısını bırakması için
+    let link = null;
+    const myRadio = new N.Radio({ write: u8 => link.write(u8) }, 8000);
+    link = await openLinkRetry(port, u8 => myRadio.feed(u8), N.AUTO_OPEN_MS, null, RECONNECT_DELAYS,
+      (i, n, s) => setStatus($('status'), 'Yeniden bağlanılıyor… deneme ' + (i + 1) + '/' + n + ' (' + Math.round(s / 1000) + ' sn sonra)', 'busy'));
+    adoptSerial(link, myRadio, port);
+    const pr = await N.probeRadio(myRadio, N.PROBE_MS);
+    if (!pr.ok) throw pr.error;
+    devInfo = pr.info; probeState = 'ok'; lastGoodPort = port;
+    if (didOrig) {                              // aynı telsiz mi? (kimlik alanı; ad değişmiş olabilir)
+      const d = await myRadio.getDid(), a = N.parseDid(d), b = N.parseDid(didOrig);
+      sameRadio = a.id === b.id && a.vendor === b.vendor;
+    }
+    ok = true;
+  } catch (e) { why2 = (e && e.message) || String(e); log('Yeniden bağlanılamadı: ' + why2); }
+  reconnecting = false; busy = false;
+  if (ok && sameRadio) {
+    hideConnHelp(); showInfo();
+    setStatus($('status'), 'Yeniden bağlandı ✓ (ürün ' + devInfo.product + ', firmware ' + devInfo.fw + ')', 'ok');
+    log('Yeniden bağlantı kuruldu; okunan bilgiler ve yedek durumu korundu.');
+    startKeepAlive();
+  } else {
+    await teardown();
+    setStatus($('status'), ok ? 'Başka bir telsize bağlanıldı' : 'Bağlantı koptu, yeniden kurulamadı', ok ? 'warn' : 'bad');
+    if (ok) log('Bağlanılan telsizin kimliği öncekinden farklı: bilgiler sıfırlandı, adım 2\'den başlayın.');
+    else showConnHelp(N.explainPortError(Object.assign(new Error(why2 || why), { name: 'ConnectionLost' }), 'open'));
+  }
   refresh();
 }
 
@@ -722,6 +817,7 @@ async function closeLinks() {
 }
 
 async function teardown() {
+  stopKeepAlive();
   radio = null; sim = null; devInfo = null; didOrig = msgOrig = null; backupSaved = false; foreign = false;
   await closeLinks();
   probeState = null; $('portInfo').textContent = '';
@@ -738,13 +834,15 @@ async function teardown() {
 /* ---- okuma ve zorunlu yedek ---- */
 async function readNow() {
   busy = true; refresh(); setChip($('chipRead'), 'Okunuyor…', 'busy');
+  await waitPing();
+  const rad = radio; if (!rad) { busy = false; refresh(); return; }
   let failed = false, stop = false;
   try {
-    try { devInfo = await radio.getDevInfo(); log('Telsiz bilgisi: ürün=' + devInfo.product + ', donanım=' + devInfo.hw + ', yazılım=' + devInfo.fw); }
+    try { devInfo = await rad.getDevInfo(); log('Telsiz bilgisi: ürün=' + devInfo.product + ', donanım=' + devInfo.hw + ', yazılım=' + devInfo.fw); }
     catch (e) { failed = true; stop = !!(e && e.name === 'RadioTimeout'); log('Telsiz bilgisi okunamadı: ' + e.message); surface(e); }
     let changed = false;
     if (!stop) try {
-      const d = await radio.getDid();
+      const d = await rad.getDid();
       if (!didOrig) {
         didOrig = d.slice(); changed = true;
         const p = N.parseDid(d);
@@ -755,7 +853,7 @@ async function readNow() {
       }
     } catch (e) { failed = true; stop = !!(e && e.name === 'RadioTimeout'); log('Bluetooth adı okunamadı: ' + e.message); surface(e); }
     if (!stop) try {
-      const m = await radio.getMsg();
+      const m = await rad.getMsg();
       log('Açılış mesajı: "' + m.text + '"' + (m.ascii ? '' : ' (ASCII dışı bayt içeriyor)'));
       if (!msgOrig) { msgOrig = m; changed = true; }
     } catch (e) { failed = true; log('Açılış mesajı okunamadı: ' + e.message); surface(e); }
@@ -784,6 +882,8 @@ function makeBackupLink() {
 
 async function fullBackup() {
   busy = true; refresh();
+  await waitPing();
+  const rad = radio; if (!rad) { busy = false; refresh(); return; }
   $('fullDl').innerHTML = '';
   const total = N.BACKUP_PLAN.length;
   $('prog').hidden = $('progLabel').hidden = false;
@@ -797,7 +897,7 @@ async function fullBackup() {
   setStatus($('fullStatus'), 'Okunuyor…');
   try {
     log('Tam yedek başladı (' + total + ' salt okunur komut).');
-    const entries = await radio.readBackup(progress);
+    const entries = await rad.readBackup(progress);
     const bad = entries.filter(e => e.reply.slice(0, 2) !== '00').length;
     const name = 'vr-n76-tam-yedek-' + stamp() + '.json';
     $('fullDl').appendChild(download(N.makeBackupJson(entries), name, 'Tam yedeği indir', () => log('Tam yedek indirildi: ' + name)));
@@ -810,26 +910,84 @@ async function fullBackup() {
   } finally { busy = false; refresh(); }
 }
 
-/* ---- firmware yükleme ---- */
+/* ---- firmware imajı: sayfa açılırken (Bluetooth bağlanmadan önce) indirilir ve doğrulanır ---- */
+function setImg(text, cls) { const el = $('imgState'); el.textContent = text; el.className = 'status ' + (cls || ''); }
+function showImg() {
+  if (imageBytes) { setImg('✓ İmaj hazır (' + fmtBytes(imageBytes.length) + ', SHA-256 doğrulandı)', 'ok'); $('imgRetryBtn').hidden = true; $('imgHelp').hidden = true; }
+  else if (imgErr) { setImg('✗ İmaj indirilemedi: ' + imgErr, 'bad'); $('imgRetryBtn').hidden = false; $('imgHelp').hidden = false; }
+}
+async function fetchImage() {
+  if (location.protocol === 'file:') throw new Error('sayfa dosyadan (file://) açılmış; adresi tarayıcıdan açın ya da imajı "Dosyadan seç…" ile verin');
+  let last = null;
+  for (let a = 1; a <= 4; a++) {
+    try {
+      setImg('İmaj indiriliyor' + (a > 1 ? ' (deneme ' + a + '/4)' : '') + '…', 'busy');
+      const r = await fetch(IMG.file, { cache: a === 1 ? 'default' : 'reload' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      let bytes;
+      if (r.body && r.body.getReader) {
+        const rd = r.body.getReader(), parts = []; let n = 0;
+        for (;;) {
+          const { value, done } = await rd.read();
+          if (done) break;
+          parts.push(value); n += value.length;
+          setImg('İmaj indiriliyor… %' + Math.min(99, Math.floor(100 * n / IMG.size)), 'busy');
+        }
+        bytes = new Uint8Array(n); let o = 0; for (const p of parts) { bytes.set(p, o); o += p.length; }
+      } else bytes = new Uint8Array(await r.arrayBuffer());
+      await O.verifyImage(bytes, IMG_ID);        // boyut + SHA-256; uyuşmazsa hata (önbellek bozuksa sonraki denemede yeniden indirilir)
+      return bytes;
+    } catch (e) {
+      last = e; log('İmaj indirme hatası (' + a + '/4): ' + (e && e.message || e));
+      if (a < 4) await sleep(1500 * a);
+    }
+  }
+  throw last;
+}
 async function loadImage() {
   if (imageBytes) return imageBytes;
-  setStatus($('checkStatus'), 'İmaj indiriliyor…', 'busy');
-  log('İmaj indiriliyor: ' + IMG.file);
-  const r = await fetch(IMG.file, { cache: 'no-store' });
-  if (!r.ok) throw new Error('İmaj indirilemedi (HTTP ' + r.status + ')');
-  const bytes = new Uint8Array(await r.arrayBuffer());
-  await O.verifyImage(bytes, IMG_ID);           // boyut + SHA-256; uyuşmazsa hata
-  imageBytes = bytes;
-  log('İmaj doğrulandı: ' + bytes.length + ' bayt, SHA-256 ' + IMG.sha256.slice(0, 16) + '…');
-  return bytes;
+  if (imgLoading) return imgLoading;
+  imgErr = '';
+  imgLoading = (async () => {
+    try {
+      log('İmaj indiriliyor: ' + IMG.file);
+      imageBytes = await fetchImage();
+      log('İmaj doğrulandı: ' + imageBytes.length + ' bayt, SHA-256 ' + IMG.sha256.slice(0, 16) + '…');
+    } catch (e) {
+      const m = (e && e.message) || String(e);
+      imgErr = m + (m === 'Failed to fetch' ? ' (ağ bağlantısı kesildi ya da engellendi)' : '');
+      log('İmaj HATA: ' + imgErr);
+    }
+    imgLoading = null; showImg(); refresh();
+    return imageBytes;
+  })();
+  return imgLoading;
 }
 
-/** Telsize bağlanan bir OtaSession üretir (yeniden bağlanmada da çağrılır). */
+/** Telsize bağlanan bir OtaSession üretir. İlk çağrıda AÇIK Bluetooth bağlantısı kullanılır (kapatıp yeniden açmak gerekmez:
+ *  Windows yeniden açmayı sık sık geciktirir); telsiz yeniden başladıktan sonraki çağrılarda port yeniden açılır. */
 async function otaConnect() {
   if (activeKind === 'sim') return simOta.connect(m => log('  ' + m));
+  const logm = m => log('  ' + m);
+  if (otaReuse && serialLink && radio && !serialLink.deadWhy) {
+    otaReuse = false;
+    const r = radio, l = serialLink;
+    const s = new O.OtaSession({
+      write: u8 => l.write(u8),
+      close: async () => {
+        delete r.feed;                                  // gelen veri yeniden normal telsiz okuyucusuna gider
+        if (!l.deadWhy) l.onClose = why => { if (radio === r) lost(why); };
+      },
+    }, logm);
+    r.feed = u8 => s.feed(u8);
+    l.onClose = why => { l.deadWhy = why; s.markDead(why); };
+    return s;
+  }
+  await closeLinks();                                   // kopmuş eski bağlantı varsa bırak, sonra yeni bağlantı aç
   let link = null;
-  const s = new O.OtaSession({ write: u8 => link.write(u8), close: () => (link ? link.close() : Promise.resolve()) }, m => log('  ' + m));
-  link = await N.openSerialLink(lastTarget.port, { timeoutMs: N.CONNECT_TIMEOUT_MS, onData: u8 => s.feed(u8), onClose: why => s.markDead(why) });
+  const s = new O.OtaSession({ write: u8 => link.write(u8), close: () => (link ? link.close() : Promise.resolve()) }, logm);
+  link = await openLinkRetry(lastTarget.port, u8 => s.feed(u8), N.CONNECT_TIMEOUT_MS, null, [1500, 3000, 5000], null);
+  link.onClose = why => s.markDead(why);
   return s;
 }
 
@@ -846,17 +1004,17 @@ async function keepAwake(on) {
   } catch (e) { log('Ekran uyku kilidi alınamadı (' + e.message + '); bilgisayarın uyumadığından emin olun.'); }
 }
 
-/** Ortak önkoşul: bağlantıyı bu sayfanın OTA oturumuna bırak. Bağlantı sonradan "reopen" ile yenilenir. */
+/** Ortak önkoşul: imaj hazır olmalı; ilk OTA bağlantısı açık Bluetooth bağlantısını kullanır. */
 async function beginOta() {
-  const image = await loadImage();
-  if (activeKind === 'sim') simOta = O.createOtaSimulator({ image, chunk: 247, rebootConnectFailures: 1 });
-  await closeLinks();
-  return image;
+  if (!imageBytes) throw new Error('İmaj henüz hazır değil');
+  if (activeKind === 'sim') simOta = O.createOtaSimulator({ image: imageBytes, chunk: 247, rebootConnectFailures: 1 });
+  otaReuse = true;
+  return imageBytes;
 }
 
 async function runCheck() {
   busy = true; refresh(); setStatus($('checkStatus'), 'Denetleniyor…', 'busy');
-  const target = lastTarget;
+  await waitPing();
   try {
     const image = await beginOta();
     const r = await O.check({ image, imageId: IMG_ID, connect: otaConnect });
@@ -866,7 +1024,8 @@ async function runCheck() {
     setStatus($('checkStatus'), 'Denetim başarısız: ' + e.message, 'bad'); log('Denetim HATA: ' + e.message);
   } finally {
     busy = false; refresh();
-    if (target && target.kind === 'serial') await connect(target);
+    const l = serialLink;
+    if (activeKind === 'serial' && l && l.deadWhy) lost(l.deadWhy);       // denetim sırasında bağlantı koptuysa otomatik yeniden bağlan
   }
 }
 
@@ -921,7 +1080,13 @@ async function runFlash() {
     if (unconfirmed) $('resumeBox').open = true;
   }
   busy = false;
-  // Yükleme sonrası bağlantı kapalı: arayüzü sıfırla (sonuç kutuları ve "before" korunur).
+  const l = serialLink;
+  if (!ok && activeKind === 'serial' && radio && l && !l.deadWhy) {
+    // Onaydan önce başarısız oldu ve Bluetooth bağlantısı ayakta: bağlantı ve okunan bilgiler korunur, yeniden bağlanmak gerekmez
+    log('Bağlantı korundu; sorunu giderip "Yüklemeyi başlat"ı yeniden deneyebilirsiniz.');
+    setStatus($('status'), 'Bağlı (yükleme yapılmadı)', 'ok'); refresh(); return;
+  }
+  // Yükleme sonrası / bağlantı kopmuş: arayüzü sıfırla (sonuç kutuları ve "before" korunur).
   const keepBefore = before, keepResult = $('flashResult').innerHTML, keepCls = $('flashResult').className;
   await teardown();
   before = keepBefore; $('flashResult').innerHTML = keepResult; $('flashResult').className = keepCls;
@@ -932,9 +1097,12 @@ async function runResume() {
   if (!radio || busy || flashing) return;
   if (!confirm('Yalnız bekleyen güncellemeyi onaylamak için telsize bağlanılacak (veri gönderilmez). Devam edilsin mi?')) return;
   busy = true; refresh(); setStatus($('resumeStatus'), 'Onaylanıyor…', 'busy');
+  await waitPing();
+  let okR = false;
   try {
     const image = await beginOta();
     await O.resume({ image, imageId: IMG_ID, connect: otaConnect, log: m => log(m), onPhase: p => log('— ' + (PHASES[p] || p)) });
+    okR = true;
     setStatus($('resumeStatus'), '✓ Güncelleme onaylandı', 'ok'); log('Yarım kalan güncelleme onaylandı.');
     $('flashResult').className = 'banner'; $('flashResult').innerHTML = '<b>Tamam: güncelleme onaylandı.</b> Telsizi kapatıp açın ve menüleri kontrol edin.';
     if (!before) before = { fw: O.FW_BASE, name: didOrig ? N.parseDid(didOrig).model : null, nameHex: didOrig ? N.toHex(didOrig) : null, msgHex: msgOrig ? N.toHex(msgOrig.raw) : null, msgText: msgOrig ? msgOrig.text : null };
@@ -943,14 +1111,18 @@ async function runResume() {
     setStatus($('resumeStatus'), 'Onaylanamadı: ' + e.message, 'bad'); log('Onay HATA: ' + e.message);
   } finally {
     busy = false;
-    const keep = before; await teardown(); before = keep; setStatus($('status'), 'Bağlı değil'); refresh();
+    const l = serialLink;
+    if (!okR && activeKind === 'serial' && radio && l && !l.deadWhy) { refresh(); }       // başarısız ama bağlantı ayakta: korunur
+    else { const keep = before; await teardown(); before = keep; setStatus($('status'), 'Bağlı değil'); refresh(); }
   }
 }
 
 async function postCheck() {
   busy = true; refresh(); setStatus($('postStatus'), 'Okunuyor…', 'busy'); setChip($('chipPost'), 'Okunuyor…', 'busy');
+  await waitPing();
+  const rad = radio; if (!rad) { busy = false; refresh(); return; }
   try {
-    const info = await radio.getDevInfo(), did = await radio.getDid(), msg = await radio.getMsg();
+    const info = await rad.getDevInfo(), did = await rad.getDid(), msg = await rad.getMsg();
     const rows = [];
     const row = (label, good, text) => rows.push('<li>' + (good ? '✓' : '✗') + ' ' + label + ': ' + esc(text) + '</li>');
     const fwGood = info.fw === O.FW_BASE;
@@ -1007,7 +1179,7 @@ $('imgSha').textContent = IMG.sha256; $('imgMd5').textContent = IMG.md5;
 const hasSerial = 'serial' in navigator;
 const touchPrimary = !!(window.matchMedia && matchMedia('(pointer: coarse)').matches);
 const CONN_NOTES = {
-  serial: 'Listede <b>Bluetooth bağlantısı üzerinden Standart Seri (COMn)</b> satırları görünür; telsiz için <b>giden (outgoing)</b> olan çalışır, çalışmazsa diğerini seçin (Windows: Aygıt Yöneticisi → Bağlantı Noktaları (COM ve LPT)). Gelen porta açma başarılı olur ama telsiz yanıt vermez. Bağlanınca sayfa telsize salt okunur GET_DEV_INFO ile yanıt sorar (en çok 8 sn). Port açılırken Bluetooth bağlantısı kurulur; birkaç saniye, bazen yarım dakikaya kadar sürebilir ve bu normaldir. <b>Otomatik bul</b> bu siteye daha önce izin verilmiş portları sırayla sınar.',
+  serial: 'Listede <b>Bluetooth bağlantısı üzerinden Standart Seri (COMn)</b> satırları görünür; telsiz için <b>giden (outgoing)</b> olan çalışır, çalışmazsa diğerini seçin (Windows: Aygıt Yöneticisi → Bağlantı Noktaları (COM ve LPT)). Gelen porta açma başarılı olur ama telsiz yanıt vermez. Bağlanınca sayfa telsize salt okunur GET_DEV_INFO ile yanıt sorar (en çok 8 sn). Port açılırken Bluetooth bağlantısı kurulur; birkaç saniye, bazen yarım dakikaya kadar sürebilir ve bu normaldir; Windows bağlantıyı hemen bırakmadığı için ilk deneme düşerse sayfa kendiliğinden yeniden dener. Bağlıyken sayfa bağlantıyı canlı tutmak için 7 sn\'de bir salt okunur sürüm sorgusu gönderir; bağlantı koparsa <b>otomatik yeniden bağlanır</b> ve okunan bilgileri/yedek durumunu korur. <b>Otomatik bul</b> bu siteye daha önce izin verilmiş portları sırayla sınar.',
   sim: 'Simülatör telsize hiçbir şey göndermez; yükleme dahil tüm akışı güvenle deneyebilirsiniz (sahte telsiz imajı alır, gerçek aygıta dokunulmaz).',
 };
 function updateModeNote() { $('connNote').innerHTML = CONN_NOTES[mode()]; }
@@ -1038,6 +1210,17 @@ coord = N.createTabCoordinator({
   },
 });
 addEventListener('pagehide', () => { if (coord) coord.close(); });
+$('imgRetryBtn').onclick = () => { imgErr = ''; loadImage(); };
+$('imgFile').onchange = async ev => {
+  const f = ev.target.files[0]; ev.target.value = ''; if (!f) return;
+  try {
+    const b = new Uint8Array(await f.arrayBuffer());
+    await O.verifyImage(b, IMG_ID);
+    imageBytes = b; imgErr = ''; log('İmaj dosyadan alındı ve doğrulandı: ' + f.name);
+  } catch (e) { imgErr = 'Seçilen dosya imajla uyuşmuyor: ' + e.message; log(imgErr); }
+  showImg(); refresh();
+};
+loadImage();
 refresh();
 </script>
 </body>

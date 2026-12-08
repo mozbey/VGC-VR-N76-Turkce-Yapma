@@ -53,6 +53,7 @@ Sayfadaki **Simülatör** modu telsize hiçbir şey göndermeden tüm akışı (
 - **Otomatik yeniden deneme yok:** yazma komutları hiçbir koşulda kendiliğinden tekrarlanmaz.
 - Yükleme sırasında sekme kapatma uyarısı ve ekran uyku kilidi devrededir.
 - Yalnız Bluetooth COM portu ve simülatör desteklenir; **telefondan (BLE) yükleme yoktur**.
+- **Bağlantı dayanıklılığı:** imaj sayfa açılırken indirilir ve doğrulanır (yeniden deneme; olmazsa dosyadan seçilebilir); Bluetooth COM portu açılamazsa (Windows'ta sık görülür) sayfa bekleyip yeniden dener; bağlıyken 7 sn'de bir salt okunur sürüm sorgusu bağlantıyı canlı tutar; bağlantı koparsa aynı porta otomatik yeniden bağlanır (aynı telsizse okunan bilgi ve yedek durumu korunur); ilk yükleme oturumu açık bağlantıyı kullanır, kapatıp yeniden açmaz.
 
 ## Denenenler
 
@@ -60,6 +61,7 @@ Sayfadaki **Simülatör** modu telsize hiçbir şey göndermeden tüm akışı (
 |---|---|
 | İmajın telsize resmî güncelleme (OTA) yoluyla yüklenmesi ve telsiz tarafından onaylanması (Python aracıyla, yazılım 150) | gerçek VR-N76'da doğrulandı: "güncelleme tamamlandı ve onaylandı", yükleme sonrası kanal ve ayarlar aynı |
 | Bu web sayfasının yükleme yolu (Web Serial, çerçeveleme, izin listesi, sürüm kapısı, iptal, yarım kalan güncelleme) | **yalnız simülatör ve birim testleriyle** doğrulandı; gerçek telsize bu sayfadan **henüz yüklenmedi** |
+| Bağlantı koparsa otomatik yeniden bağlanma, port açma yeniden denemesi, canlı tutma, imaj indirme hatası, açık bağlantıyla denetim ve yükleme | sahte seri port + simülatörle tarayıcıda denendi; **gerçek Bluetooth COM portunda denenmedi** |
 | Menü ekranları | imaj tek telsizde yüklendi; her menü ekranı tek tek denenmedi |
 | Windows dışı işletim sistemleri, başka tarayıcılar | denenmedi |
 
