@@ -60,8 +60,9 @@ Sayfadaki **Simülatör** modu telsize hiçbir şey göndermeden tüm akışı (
 | Ne | Durum |
 |---|---|
 | İmajın telsize resmî güncelleme (OTA) yoluyla yüklenmesi ve telsiz tarafından onaylanması (Python aracıyla, yazılım 150) | gerçek VR-N76'da doğrulandı: "güncelleme tamamlandı ve onaylandı", yükleme sonrası kanal ve ayarlar aynı |
-| Bu web sayfasının yükleme yolu (Web Serial, çerçeveleme, izin listesi, sürüm kapısı, iptal, yarım kalan güncelleme) | **yalnız simülatör ve birim testleriyle** doğrulandı; gerçek telsize bu sayfadan **henüz yüklenmedi** |
-| Bağlantı koparsa otomatik yeniden bağlanma, port açma yeniden denemesi, canlı tutma, imaj indirme hatası, açık bağlantıyla denetim ve yükleme | sahte seri port + simülatörle tarayıcıda denendi; **gerçek Bluetooth COM portunda denenmedi** |
+| Bu web sayfasından yükleme (Windows, Bluetooth COM portu, Web Serial) | **gerçek VR-N76'da başarılı**: sayfa üzerinden Türkçe firmware yüklendi ve telsiz tarafından onaylandı (geliştiricinin bildirimi, tek telsiz) |
+| Web sayfasının çerçeveleme, izin listesi, sürüm kapısı, iptal, yarım kalan güncelleme yolları | simülatör ve birim testleriyle doğrulandı; gerçek telsizde yalnız başarılı yükleme yolu görüldü, iptal ve "yarım kalan güncellemeyi onayla" yolları gerçek telsizde denenmedi |
+| Bağlantı koparsa otomatik yeniden bağlanma, port açma yeniden denemesi, canlı tutma, imaj indirme hatası | sahte seri port + simülatörle tarayıcıda denendi; gerçek yüklemede bu yolların devreye girip girmediği kaydedilmedi |
 | Menü ekranları | imaj tek telsizde yüklendi; her menü ekranı tek tek denenmedi |
 | Windows dışı işletim sistemleri, başka tarayıcılar | denenmedi |
 
